@@ -1,0 +1,35 @@
+{
+  "name": "dlmm-pingpong",
+  "version": "1.0.0",
+  "description": "1-bin ping-pong market maker for Meteora DLMM (reconstruction of an observed on-chain bot)",
+  "main": "src/bot.js",
+  "scripts": {
+    "start": "node src/start.js",
+    "once": "node src/bot.js --once",
+    "auto": "node src/auto.js",
+    "dashboard": "node src/dashboard.js",
+    "scan": "node src/auto.js --once",
+    "exit": "node src/exit.js",
+    "replay": "node scripts/replay-exit-policy.cjs",
+    "compare": "node scripts/compare-ab.cjs",
+    "cooldown": "node scripts/cooldown-analysis.cjs",
+    "timing": "node scripts/timing.cjs",
+    "sim:runner": "node scripts/sim-runner.cjs",
+    "sim:trend": "node scripts/sim-trend.cjs",
+    "test": "node test/strategy.test.js && node test/position.test.js && node test/paper.test.js && node test/pool.test.js && node test/datapi.test.js && node test/regime.test.js && node test/scanner.test.js && node test/pnl.test.js && node test/faststop.test.js && node test/exit.test.js && node test/auto.test.js && node test/cooldown.test.js && node test/binarray.test.js && node test/swap.test.js && node test/dashboard.test.js"
+  },
+  "keywords": [
+    "solana",
+    "meteora",
+    "dlmm",
+    "market-making"
+  ],
+  "license": "MIT",
+  "dependencies": {
+    "@meteora-ag/dlmm": "1.9.14",
+    "@solana/spl-token": "0.4.14",
+    "@solana/web3.js": "1.98.4",
+    "bn.js": "5.2.5",
+    "dotenv": "17.2.3"
+  }
+}

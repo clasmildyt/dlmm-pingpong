@@ -1,0 +1,7 @@
+{
+  "since": "2026-12-18T03:07:00+07:00",
+  "label": "18 Des 2026 pukul 03:07 WIB",
+  "targetSessions": 40,
+  "targetDivergencesMin": 5,
+  "reason": "Baseline pantau direset karena model fee paper diperbaiki pada 18 Des 2026 pukul 03:07 WIB (sebelumnya fee diberikan penuh per fill; sekarang fee hanya dari volume yang melewati bin dikali pangsa likuiditas). Semua hitungan threshold pantau dihitung ulang sejak titik ini; angka sebelum baseline hanya histori model lama."
+}
