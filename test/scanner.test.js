@@ -7,6 +7,8 @@ const {
   binArrayIndex,
   evaluateNonRefundableGate,
   deepCheck,
+  resolveMintAuthorityDisabled,
+  clearMintAuthorityCache,
   SOL_MINT,
 } = require("../src/scanner");
 
@@ -214,14 +216,15 @@ const DEEP_CFG = {
   const { client } = dropFixture(nowSec);
   const parsed = parsePoolRow(fixtureRow());
 
-  const rejected = await deepCheck(client, parsed, DEEP_CFG, { nowSec });
+  const mintOk = async () => true; // fixture lolos mint authority (offline)
+  const rejected = await deepCheck(client, parsed, DEEP_CFG, { nowSec, fetchMintAuthority: mintOk });
   assert.strictEqual(rejected.pass, false);
   assert.ok(
     rejected.failures.some((f) => f.includes("drop 15m")),
     `harus ada kegagalan sharp-drop, dapat: ${rejected.failures.join(" | ")}`
   );
 
-  const allowed = await deepCheck(client, parsed, { ...DEEP_CFG, maxEntryDropPct: 0 }, { nowSec });
+  const allowed = await deepCheck(client, parsed, { ...DEEP_CFG, maxEntryDropPct: 0 }, { nowSec, fetchMintAuthority: mintOk });
   assert.strictEqual(
     allowed.failures.some((f) => f.includes("drop 15m")),
     false,
@@ -243,7 +246,7 @@ const DEEP_CFG = {
     }),
     poolOhlcv: async () => ({ data: upBars }),
   };
-  const up = await deepCheck(upClient, parsed, DEEP_CFG, { nowSec });
+  const up = await deepCheck(upClient, parsed, DEEP_CFG, { nowSec, fetchMintAuthority: mintOk });
   assert.strictEqual(
     up.failures.some((f) => f.includes("drop 15m")),
     false,
@@ -251,5 +254,46 @@ const DEEP_CFG = {
   );
 
   console.log("ok - sharp-drop entry gate rejects a crashing pool, keeps rising pools");
+
+  // Mint authority gate di deep check (fail-closed) + semantik cache:
+  // mati = permanen, aktif = TTL pendek, kegagalan tidak di-cache.
+  clearMintAuthorityCache();
+  const mintParsed = parsePoolRow(fixtureRow());
+  mintParsed.nonSolMint = "MintActive111111111111111111111111111111";
+  const activeRes = await deepCheck(client, mintParsed, { ...DEEP_CFG, maxEntryDropPct: 0 }, { nowSec, fetchMintAuthority: async () => false });
+  assert.strictEqual(activeRes.pass, false);
+  assert.ok(activeRes.failures.some((f) => f.includes("mint authority masih aktif")), `dapat: ${activeRes.failures.join(" | ")}`);
+
+  clearMintAuthorityCache();
+  const unknownParsed = parsePoolRow(fixtureRow());
+  unknownParsed.nonSolMint = "MintUnknown11111111111111111111111111111";
+  const unknownRes = await deepCheck(client, unknownParsed, { ...DEEP_CFG, maxEntryDropPct: 0 }, { nowSec, fetchMintAuthority: async () => null });
+  assert.strictEqual(unknownRes.pass, false);
+  assert.ok(unknownRes.failures.some((f) => f.includes("mint authority tidak terkonfirmasi mati")), `dapat: ${unknownRes.failures.join(" | ")}`);
+
+  clearMintAuthorityCache();
+  let trueCalls = 0;
+  const fetcherTrue = async () => { trueCalls++; return true; };
+  const CACHE_MINT = "MintCache1111111111111111111111111111111";
+  assert.strictEqual(await resolveMintAuthorityDisabled(CACHE_MINT, { fetcher: fetcherTrue, nowMs: 1000 }), true);
+  assert.strictEqual(await resolveMintAuthorityDisabled(CACHE_MINT, { fetcher: fetcherTrue, nowMs: 1000 + 365 * 86_400_000 }), true);
+  assert.strictEqual(trueCalls, 1, "mint yang sudah mati di-cache permanen");
+
+  clearMintAuthorityCache();
+  let falseCalls = 0;
+  const fetcherFalse = async () => { falseCalls++; return false; };
+  assert.strictEqual(await resolveMintAuthorityDisabled(CACHE_MINT, { fetcher: fetcherFalse, nowMs: 1000 }), false);
+  assert.strictEqual(await resolveMintAuthorityDisabled(CACHE_MINT, { fetcher: fetcherFalse, nowMs: 2000 }), false);
+  assert.strictEqual(falseCalls, 1, "mint aktif masih dalam TTL, tidak fetch ulang");
+  await resolveMintAuthorityDisabled(CACHE_MINT, { fetcher: fetcherFalse, nowMs: 1000 + 31 * 60_000 });
+  assert.strictEqual(falseCalls, 2, "mint aktif dicek ulang setelah TTL lewat");
+
+  clearMintAuthorityCache();
+  let flakyCalls = 0;
+  const fetcherFlaky = async () => { flakyCalls++; if (flakyCalls === 1) throw new Error("RPC sibuk"); return true; };
+  assert.strictEqual(await resolveMintAuthorityDisabled(CACHE_MINT, { fetcher: fetcherFlaky, nowMs: 1000 }), null);
+  assert.strictEqual(await resolveMintAuthorityDisabled(CACHE_MINT, { fetcher: fetcherFlaky, nowMs: 1000 }), true);
+  assert.strictEqual(flakyCalls, 2, "kegagalan tidak di-cache, percobaan berikut fetch lagi");
+  console.log("ok - mint authority: aktif ditolak, tak diketahui gagal-aman, cache mati permanen/aktif ber-TTL");
   console.log("all scanner tests passed");
 })();

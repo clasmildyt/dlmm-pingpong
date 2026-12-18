@@ -97,6 +97,7 @@ const scannerCfg = {
   // market structure, not a paper-only artifact).
   maxEntryDropPct: cfg.autoMaxEntryDropPct,
   deepCheckLimit: cfg.autoDeepCheckLimit,
+  rpcUrl: cfg.rpcUrl,
   backtestAsGate: LIVE,
   regime: regimeCfgFromEnv(),
 };

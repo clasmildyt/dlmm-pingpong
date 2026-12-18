@@ -8,7 +8,8 @@
  *     fee-per-bin ratio, quote = SOL, blacklist, holders, freeze authority,
  *     pool age). Zero extra requests.
  *  C. Deep check for a small shortlist only: 5m volume history + OHLCV from
- *     the same Data API, regime verdict (src/regime.js) and a 1-bin ping-pong
+ *     the same Data API, mint-authority check from the on-chain mint account,
+ *     regime verdict (src/regime.js) and a 1-bin ping-pong
  *     backtest replay. Ranking uses the backtest outcome (LVR-net style),
  *     never headline fee APR alone.
  *
@@ -24,6 +25,8 @@ const {
   normalizeVolumeBars,
 } = require("./regime");
 const { BIN_ARRAY_RENT_SOL } = require("./pnl");
+const { Connection, PublicKey } = require("@solana/web3.js");
+const { unpackMint } = require("@solana/spl-token");
 // Bin-array index math lives in src/binarray.js now (shared with the child
 // bot's rebalance-time rent guard). Re-exported here for existing callers.
 const { binArrayIndex } = require("./binarray");
@@ -110,6 +113,10 @@ function parsePoolRow(row) {
     nonSolSymbol: nonSol?.symbol || "",
     holders: num(nonSol?.holders),
     freezeDisabled: nonSol?.freeze_authority_disabled === true ? true : nonSol?.freeze_authority_disabled === false ? false : null,
+    // Mint authority status is NOT in the Data API row (unlike freeze).
+    // Filled in during deepCheck from the on-chain mint account; null here
+    // means "not checked yet" and deepCheck fails closed on it.
+    mintAuthorityDisabled: null,
     marketCap: num(nonSol?.market_cap),
     solPriceUsd: num(solToken?.price),
     raw: row,
@@ -200,13 +207,90 @@ function nextStartStreak(prev, lastBarTs, barSec = 300) {
   return { barTs: lastBarTs, count: 1 };
 }
 
+// --- Mint authority check (deep check only, fail-closed) -------------------
+// The Data API does not report mint authority, so for shortlisted pools we
+// read the mint account once from RPC and decode it locally. Caching:
+// renounced (disabled) is permanent - a null authority can never mint again;
+// still-active gets a short TTL because it may be renounced later; failures
+// (RPC errors, unknown) are never cached. Cache is in-memory per process.
+const mintAuthorityCache = new Map(); // mint -> { disabled, expiresAt }
+const mintConnections = new Map(); // rpcUrl -> Connection
+const MINT_ACTIVE_CACHE_MS_DEFAULT = 30 * 60_000;
+
+function clearMintAuthorityCache() {
+  mintAuthorityCache.clear();
+}
+
+function connectionFor(rpcUrl) {
+  let conn = mintConnections.get(rpcUrl);
+  if (!conn) {
+    conn = new Connection(rpcUrl, "confirmed");
+    mintConnections.set(rpcUrl, conn);
+  }
+  return conn;
+}
+
+async function fetchMintAuthorityDisabledFromChain(mintAddress, rpcUrl) {
+  if (!mintAddress) return null;
+  const url = rpcUrl || process.env.RPC_URL || "https://solana-rpc.publicnode.com";
+  let key;
+  try {
+    key = new PublicKey(mintAddress);
+  } catch {
+    return null;
+  }
+  const conn = connectionFor(url);
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const info = await conn.getAccountInfo(key, "confirmed");
+      if (!info) return null;
+      const mint = unpackMint(key, info, info.owner);
+      return mint.mintAuthority === null;
+    } catch {
+      if (attempt === 0) await new Promise((r) => setTimeout(r, 500));
+    }
+  }
+  return null;
+}
+
+async function resolveMintAuthorityDisabled(
+  mintAddress,
+  { rpcUrl, fetcher, activeCacheMs, nowMs = Date.now() } = {}
+) {
+  if (!mintAddress) return null;
+  const hit = mintAuthorityCache.get(mintAddress);
+  if (hit && nowMs < hit.expiresAt) return hit.disabled;
+  let disabled = null;
+  try {
+    const raw = await (fetcher || fetchMintAuthorityDisabledFromChain)(mintAddress, rpcUrl);
+    if (raw === true) disabled = true;
+    else if (raw === false) disabled = false;
+  } catch {
+    disabled = null; // failures are not cached
+  }
+  if (disabled === true) {
+    mintAuthorityCache.set(mintAddress, { disabled: true, expiresAt: Number.POSITIVE_INFINITY });
+  } else if (disabled === false) {
+    const ttl = Number.isFinite(activeCacheMs) && activeCacheMs > 0 ? activeCacheMs : MINT_ACTIVE_CACHE_MS_DEFAULT;
+    mintAuthorityCache.set(mintAddress, { disabled: false, expiresAt: nowMs + ttl });
+  }
+  return disabled;
+}
+
 /**
  * Stage C deep check for one parsed pool. Fetches 6h of 5m volume+OHLCV.
  * `invertPrices` should be true when the SOL mint is token_x.
  */
-async function deepCheck(client, parsed, cfg, { nowSec } = {}) {
+async function deepCheck(client, parsed, cfg, { nowSec, rpcUrl, fetchMintAuthority } = {}) {
   const now = nowSec ?? Math.floor(Date.now() / 1000);
   const start = now - 6 * 3600;
+  // Start the mint-authority lookup in parallel with the Data API fetches;
+  // it is cached per mint and only ever runs for shortlisted pools.
+  const mintPromise = resolveMintAuthorityDisabled(parsed.nonSolMint, {
+    rpcUrl: rpcUrl || cfg.rpcUrl,
+    fetcher: fetchMintAuthority,
+    activeCacheMs: cfg.mintActiveCacheMs,
+  });
   const [volRes, ohlcvRes] = await Promise.all([
     client.poolVolumeHistory(parsed.address, { timeframe: "5m", startTime: start, endTime: now }),
     client.poolOhlcv(parsed.address, { timeframe: "5m", startTime: start, endTime: now }),
@@ -256,6 +340,17 @@ async function deepCheck(client, parsed, cfg, { nowSec } = {}) {
       failures.push(`drop 15m ${dropPct.toFixed(1)}% <= batas -${maxDropPct}% (harga baru crash)`);
     }
   }
+  // Mint authority gate: the token creator must no longer be able to print
+  // new supply. Unknown status (RPC failure) fails closed, like freeze.
+  const mintAuthorityDisabled = await mintPromise;
+  parsed.mintAuthorityDisabled = mintAuthorityDisabled;
+  if (mintAuthorityDisabled !== true) {
+    failures.push(
+      mintAuthorityDisabled === false
+        ? "mint authority masih aktif"
+        : "mint authority tidak terkonfirmasi mati (fail-closed)"
+    );
+  }
   // Heuristic ranking score: blend of close-only PnL and the capped expanded
   // shadow PnL, plus activity, minus one-way trendiness. Documented as a
   // heuristic, not a model.
@@ -270,6 +365,7 @@ async function deepCheck(client, parsed, cfg, { nowSec } = {}) {
     backtestExpanded: expanded,
     lastBarTs,
     crossingsPerHour,
+    mintAuthorityDisabled,
     feePctUsed: feeFrac,
     score,
     pass: failures.length === 0,
@@ -349,6 +445,8 @@ module.exports = {
   listPoolRows,
   orientBars,
   deepCheck,
+  resolveMintAuthorityDisabled,
+  clearMintAuthorityCache,
   scanCandidates,
   nextStartStreak,
 };
